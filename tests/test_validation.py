@@ -20,9 +20,15 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 QT_APP = release.QApplication.instance() or release.QApplication([])
 CLIENT_RECT = (100, 50, 1024, 768)
+RELEASE_DIR = release.APP_DIR
 
 
 class ValidationTests(unittest.TestCase):
+    def test_release_dir_on_sys_path(self):
+        # 便携版 Python（python313._pth）不会把脚本目录放进 sys.path，
+        # release.py 必须自行补上，否则 import aim_engine 失败、F12 静默降级
+        self.assertIn(str(RELEASE_DIR), sys.path)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="cf-test-")
         self.addCleanup(temp.cleanup)
@@ -90,7 +96,7 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(self.window.Statistics.text(), "1000")
 
     def test_ui_has_no_removed_features(self):
-        for attr in ("shoot_event", "loop_event", "_exec_lock", "handle_f12",
+        for attr in ("shoot_event", "loop_event", "_exec_lock",
                      "handl_f9", "handle_no_dps", "execute_sequence", "check_image",
                      "start_detection_loop", "save_loop_state", "card_delay_range",
                      "card_delay_min", "card_delay_max"):
@@ -113,13 +119,35 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(reloaded.card_ratio, (0.3, 0.4))
         self.assertEqual(reloaded.summon_ratio, (0.7, 0.8))
 
-    def test_save_writes_only_current_keys(self):
+    def test_save_writes_current_keys(self):
         self.window.save_config()
         config = json.loads(Path("config.json").read_text(encoding="utf-8"))
         self.assertEqual(set(config), {
             "post_summon_seconds", "card_point_ratio",
             "summon_point_ratio", "button_template_client_width",
+            "aim_model_path", "aim_point", "aim_conf", "aim_gain_x",
+            "aim_gain_y", "aim_smoothing", "aim_deadzone_px",
+            "aim_max_step_px",
         })
+
+    def test_save_aim_settings_roundtrip(self):
+        self.window.aim_point_combo.setCurrentIndex(1)
+        self.window.aim_conf_spin.setValue(0.55)
+        self.window.aim_smoothing_spin.setValue(0.35)
+        self.window.save_config()
+        reloaded = self.new_window()
+        self.assertEqual(reloaded.aim_point, "head")
+        self.assertAlmostEqual(reloaded.aim_conf, 0.55)
+        self.assertAlmostEqual(reloaded.aim_smoothing, 0.35)
+        self.assertEqual(reloaded.aim_point_combo.currentData(), "head")
+
+    def test_save_keeps_unknown_config_keys(self):
+        self.window.config["legacy_key"] = 1
+        self.window.save_config()
+        config = json.loads(Path("config.json").read_text(encoding="utf-8"))
+        self.assertEqual(config.get("legacy_key"), 1)
+        reloaded = self.new_window()
+        self.assertEqual(reloaded.config.get("legacy_key"), 1)
 
     def test_invalid_stored_waits_fall_back(self):
         for value in (-1, 61, None, "bad", float("nan"), float("inf")):
@@ -485,6 +513,19 @@ class ValidationTests(unittest.TestCase):
         self.assertFalse(self.window.run_event.is_set())
         self.assertIn("自动循环停止", self.window.log.toPlainText())
         self.assertEqual(worker.call_count, 1)
+
+    def test_f12_refused_while_f11_running(self):
+        self.window.run_event.set()
+        self.window.handle_f12()
+        self.assertIsNone(self.window._aim_engine)
+        self.assertIn("F11 放卡运行中", self.window.log.toPlainText())
+
+    def test_f12_without_model_reports_missing(self):
+        self.window.run_event.clear()
+        self.assertFalse(self.window.aim_model_path.is_file())
+        self.window.handle_f12()
+        self.assertIsNone(self.window._aim_engine)
+        self.assertIn("模型不存在", self.window.log.toPlainText())
 
     def test_save_keeps_function_key_listener(self):
         self.window.save_config()

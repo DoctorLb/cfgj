@@ -9,11 +9,13 @@ a = Analysis(
     datas=[
         ('config.json', '.'),  # 包含配置文件
         ('summon_button_custom.png', '.'),  # 召唤Boss按钮模板，缺失会无法识别面板
+        ('assets/aim/yolov8n_aim.onnx', 'assets/aim'),  # F12 自动瞄准模型
     ],
     hiddenimports=[
         'pynput.keyboard._win32',  # Windows 系统需要
         'pynput.mouse._win32',
         'pyautogui',
+        'aim_engine',
         'cv2',
         'numpy'
     ],

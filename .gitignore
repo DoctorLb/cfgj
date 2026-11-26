@@ -6,5 +6,9 @@ build/
 dist/
 *.log
 debug_region.png
+assets/*
+!assets/aim/
+assets/aim/*
+!assets/aim/yolov8n_aim.onnx
 .DS_Store
 Thumbs.db

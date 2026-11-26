@@ -8,5 +8,13 @@
     0.7676,
     0.7409
   ],
-  "button_template_client_width": 1024
+  "button_template_client_width": 1024,
+  "aim_model_path": "assets/aim/yolov8n_aim.onnx",
+  "aim_point": "chest",
+  "aim_conf": 0.35,
+  "aim_gain_x": 1.0,
+  "aim_gain_y": 1.0,
+  "aim_smoothing": 0.5,
+  "aim_deadzone_px": 4,
+  "aim_max_step_px": 80
 }
