@@ -1,6 +1,49 @@
 # 程序验证结果
 
-最新运行了 77 项离线测试，全部通过。真实游戏画面下的识别和输入仍需现场验证。
+最新运行了 55 项离线测试，全部通过。真实游戏画面下的识别和输入仍需现场验证。
+
+## 2026-11-28（第十一轮）：按用户要求移除 F12 与自瞄运行功能
+
+### 范围
+
+- 按用户要求只移除运行功能，保留模型与训练素材：`assets/aim/`、`assets/dataset/`、`labeling/`、回放截图仍在磁盘上，当前程序不读取。
+- `release.py`：删除 `aim_engine` 导入与便携版 `sys.path` 补丁、全部 `aim_*` 默认值和配置读取、瞄准状态栏与参数控件、F12 热键、`handle_f12`/`start_aim`/`stop_aim`/`update_aim_status`、F11 启动时关闭瞄准、保存/退出中的瞄准逻辑；窗口标题改回“放卡挂机”，只保留 F6/F7/F11。
+- `config.json`：删除 9 个 `aim_*` 键，只保留 4 个放卡键。保存配置时主动丢弃旧配置里的 `aim_*` 键，其它未知键仍保留。
+- `build.spec`：不再打包 `assets/aim/yolov8n_aim.onnx`，hiddenimports 移除 `aim_engine`。
+- 删除 `aim_engine.py`、`tests/test_aim.py`、`tools/evaluate_aim.py`、`tools/preview_aim.py`、`tools/prepare_dataset.py`（`tools/` 目录随之移除）。
+- 保留 `capture_replay.py` 与 `回放截图.bat`，作为独立的回放截图工具。
+
+### 测试与文档
+
+- `tests/test_validation.py`：移除 6 项（4 项 F12/瞄准、1 项瞄准参数保存、1 项已不需要的 `sys.path` 回归）；新增回归“F12 不再触发任何动作”；界面已移除功能列表加入瞄准控件/方法；保存配置只写 4 个键；新增“保存时清理旧 `aim_*` 键”；未知键保留测试不变。
+- 全套 55 项离线测试通过（Python 3.13.9、offscreen Qt）。
+- README、使用说明、`config.json` 字段表同步删除 F12/瞄准内容；历史素材在文档中标注为当前不使用。
+
+### 未验证
+
+- 本次仅移除功能，未做真实游戏验证；F11 放卡逻辑与上一轮一致。
+
+## 2026-11-27（第十轮）：真机 F12 准星不动 → 增加绝对定位模式
+
+### 现场现象与排查
+
+- 用户真机日志：11.3～11.8 FPS、延迟 81～104ms，检出 3 个目标，目标坐标、误差、移动量（受 ±80 上限）都正常输出，但游戏内准星完全不动。
+- 进程检查：`crossfire.exe` 的 TokenElevation=1（提权），带 ACE 反作弊（ACE-BASE.sys、AntiCheatExpert）并反复抢前台；本程序也已提权运行。引擎未报移动失败，说明 `SendInput` 调用返回成功，但游戏不接收位移。
+- 静态扫描游戏目录：未发现 `dinput8` / `DirectInput8Create` 导入；`CShell_x64.dll` 含 `GetCursorPos`/`ClipCursor`；raw input 相关导入只在 `libcef` 中。判断为反作弊/原始输入层丢弃软件注入，轮询光标（SetCursorPos）式瞄准仍有理论可能。
+- 从非提权 shell 做的光标测试（`SendInput` 后 delta=0、`SetCursorPos` 返回 0）受前台提权游戏的 UIPI 限制，不能作为结论。
+
+### 代码变更
+
+- `aim_engine.py`：新增 `cursor_position()`、`mouse_absolute_move()`（GetCursorPos 读当前位置，SetCursorPos 定位到“当前位置+偏移”）、`AimSettings.move_mode`、`AimEngine._apply_move()`/`_move_label()`；状态与周期日志带“方式绝对定位/相对移动”；非法模式回退相对移动；失败日志和状态改为“鼠标移动失败”。
+- `release.py`：新增 `DEFAULT_AIM_MOVE_MODE = "absolute"`；界面新增“鼠标移动”下拉（绝对定位默认、相对移动可选），启动与保存都传递该参数。
+- `config.json`：新增 `"aim_move_mode": "absolute"`，共 13 个键。
+- 文档同步：README 与使用说明更新参数列表、F12 使用方法/工作方式/参数建议/常见问题、config 字段表；延迟标注为真机约 80～100ms/帧、约 12 FPS。
+- 测试新增 4 项（`MoveModeTests`）：relative 只调用 SendInput、absolute 只调用 SetCursorPos、未知值回退 relative、移动失败返回 False；全套 83 项离线测试通过。
+
+### 未验证 / 风险
+
+- 绝对定位模式尚未在游戏内验证，是否被 ACE 接受未知。
+- 若两种软件方式都无效，说明游戏/反作弊屏蔽了软件注入，纯软件方案到此为止；驱动级或硬件方案风险极高（封号），需用户另行决定。
 
 ## 2026-11-26（第九轮）：F12 自动瞄准（YOLOv8n v0）
 
@@ -48,8 +91,9 @@
 
 - 新增 `tests/test_aim.py`：ONNX 输出解析（通道优先/锚点优先/归一化）、分类 NMS、胸口/头部锚点、crawl 类跳过、crawl 重叠抑制、选靶粘滞与释放、小框/低置信过滤、死区/平滑/增益/最大步长、绿框检测与绿框内 enemy 跳过。
 - `tests/test_validation.py` 更新/新增：保存配置包含瞄准键且保留未知键、瞄准参数保存后重载、F12 在 F11 运行中拒绝、模型缺失提示、F12 不再属于“已删除功能”。
-- 全套 77 项离线测试通过。AimEngine 用真实 ONNX 做了加载/暂停/停止冒烟测试；GDI 截屏实测返回 320×240×3、像素正常；未发送真实鼠标移动（避免干扰桌面）。
+- 全套 79 项离线测试通过。AimEngine 用真实 ONNX 做了加载/暂停/停止冒烟测试；GDI 截屏实测返回 320×240×3、像素正常；未发送真实鼠标移动（避免干扰桌面）。
 - 修复启动路径：便携版 Python（`python313._pth`）不会把脚本目录加入 `sys.path`，`release.py` 启动时自行补上，避免 `aim_engine` 导入失败导致 F12 静默不可用；新增对应回归测试。
+- 修复启动闪退：瞄准状态定时器的槽函数误用了不存在的 `_aim_status_label`，PyQt5 会把槽内异常升级为 qFatal（事件日志表现为 Qt5Core `0xc0000409`），桌面快捷方式启动约 0.5 秒即退出。已改用真实控件并给槽函数加异常兜底，新增 2 项回归测试；用 pythonw + windows 平台真实窗口跑满多个定时器周期，启动/退出正常（此前只用 offscreen 测试，未执行事件循环，漏掉了定时器槽）。
 
 ### 未验证 / 局限
 
@@ -128,7 +172,7 @@
 - 只读现场检查：本机 `crossfire.exe` 客户区为 `(256,158,1024,768)`，比例换算得到卡片 `(532,543)`、召唤按钮 `(1042,727)`。
 - 用面板打开截图模拟识别：按钮处相似度 1.00、耗时约 0.03 秒；抹掉按钮后判定为未匹配。
 
-## 已通过的范围（当前 77 项）
+## 已通过的范围（当前 55 项）
 
 - 原有 Python 脚本的语法检查。
 - 配置路径固定在程序所在目录，不随启动目录变化。
@@ -136,9 +180,8 @@
 - 实际 Qt 控件初始化；召唤后等待默认 5.0 秒，输入限制 0～60 秒。
 - 未保存的界面修改不立即生效；召唤后等待配置保存与重载。
 - 加载非法等待秒数、比例或模板宽度时回退默认值。
-- 配置写入当前放卡/瞄准键，并保留文件里的未知键；仓库 `config.json` 可正常读取。
-- 瞄准 ONNX 输出解析、分类 NMS、胸口/头部锚点、绿框与 crawl 跳过、选靶粘滞、死区/平滑/增益/步长。
-- F12 与 F11 互斥、模型缺失提示、瞄准参数保存与重载。
+- 配置只写入 4 个放卡键，并保留文件里的其它未知键；旧 `aim_*` 键在保存时被清理；仓库 `config.json` 可正常读取。
+- 界面不再包含瞄准状态栏、瞄准参数控件及 F12 相关方法；按 F12 不触发取点或 F11 动作。
 - 实际等待时间，以及等待期间清除事件后立即返回。
 - 比例坐标按当前客户区换算；窗口位置/尺寸变化后点击点随之变化。
 - F6 记录卡片比例；F7 记录召唤按钮比例并保存 80×20 按钮模板；鼠标在窗口外或按钮贴近边缘时拒绝取点。
@@ -156,15 +199,16 @@
 
 使用独立临时环境：Python 3.13.9、PyQt5 5.15.11、pynput 1.8.2、PyAutoGUI 0.9.54、Pillow 13.0.0、opencv-python 5.0.0.93、numpy。未修改系统 PATH。
 
-测试文件：`tests/test_validation.py`、`tests/test_aim.py`。前者使用真实 Qt 控件，替换了键鼠监听、按键发送、截图和鼠标位置接口；配置读写使用独立临时目录，仓库配置仅被读取。后者直接加载真实 ONNX 做解析/选靶逻辑验证，并合成图片验证绿框检测。
+测试文件：`tests/test_validation.py`。使用真实 Qt 控件，替换了键鼠监听、按键发送、截图和鼠标位置接口；配置读写使用独立临时目录，仓库配置仅被读取。
 
 本机本次使用的命令（项目目录下）：
 
 ```powershell
-& 'C:\Users\<用户名>\AppData\Local\Temp\<验证环境>\runtime\python.exe' -B 'D:\AutoCard\tests\test_validation.py'
+$env:QT_QPA_PLATFORM = "offscreen"
+& 'C:\Users\libo\AppData\Local\CFMacro\runtime\python.exe' -m unittest discover -s tests -v
 ```
 
-上述临时环境可能被系统清理。Qt 的无窗口测试后端提示缺少随包字体，不影响逻辑测试，但未进行界面视觉验收。
+Qt 的无窗口测试后端提示缺少随包字体，不影响逻辑测试，但未进行界面视觉验收。
 
 ## 未验证
 

@@ -1,7 +1,7 @@
 from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                             QPushButton, QLabel, QTextEdit, QLineEdit,
-                            QDoubleSpinBox, QComboBox)
-from PyQt5.QtCore import pyqtSignal, QTimer
+                            QDoubleSpinBox)
+from PyQt5.QtCore import pyqtSignal
 import sys
 import json
 import threading
@@ -15,9 +15,6 @@ from pynput.keyboard import Key
 import pyautogui
 
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-# 便携版 Python（python313._pth）不会自动把脚本目录加入 sys.path，需手动补上才能导入同目录的 aim_engine
-if not getattr(sys, "frozen", False) and str(APP_DIR) not in sys.path:
-    sys.path.insert(0, str(APP_DIR))
 
 try:  # 多分辨率识别需要 OpenCV
     import cv2
@@ -25,12 +22,6 @@ try:  # 多分辨率识别需要 OpenCV
 except ImportError:
     cv2 = None
     np = None
-
-try:  # 瞄准模块依赖 OpenCV，缺失时仍保留 F11 放卡
-    from aim_engine import AimEngine, AimSettings
-except Exception:  # pragma: no cover - 缺少 cv2/模型时走降级
-    AimEngine = None
-    AimSettings = None
 
 
 def is_admin():
@@ -54,18 +45,10 @@ E_RETRY_SETTLE = 0.6  # 按 E 后没识别到面板，先静默复查这么久�
 PANEL_MATCH_SCORE = 0.70  # 按钮模板相似度达到该值才判定召唤面板已打开
 PANEL_WIDE_SEARCH_MIN = 0.50  # 相似度低于该值时不扩大搜索范围，省掉多余的模板匹配
 PANEL_CLOSED_HITS = 3  # 连续多少帧识别不到按钮才判定面板关闭，避免单帧误判导致多按 E
-# 自动瞄准默认值（F12 持续开启/关闭；爬行态 crawl 会被模型单独标出并跳过）
-DEFAULT_AIM_MODEL = "assets/aim/yolov8n_aim.onnx"
-DEFAULT_AIM_POINT = "chest"
-DEFAULT_AIM_CONF = 0.35
-DEFAULT_AIM_GAIN = 1.0
-DEFAULT_AIM_SMOOTHING = 0.5
-DEFAULT_AIM_DEADZONE = 4
-DEFAULT_AIM_MAX_STEP = 80
 
 
 def _enable_dpi_awareness():
-    """按物理像素取窗口坐标，保证瞄准 ROI 与鼠标坐标一致。"""
+    """按物理像素取窗口坐标，保证点击位置和鼠标坐标一致。"""
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PER_MONITOR_AWARE
     except Exception:
@@ -218,39 +201,12 @@ class MacroApp(QWidget):
             self.post_summon_seconds = wait_seconds
         except (TypeError, ValueError):
             self.post_summon_seconds = POST_SUMMON_SECONDS
-        self.aim_point = self.read_choice("aim_point", DEFAULT_AIM_POINT,
-                                          ("chest", "head"))
-        self.aim_conf = self.read_bounded_float(
-            "aim_conf", DEFAULT_AIM_CONF, 0.05, 0.95)
-        self.aim_gain_x = self.read_bounded_float(
-            "aim_gain_x", DEFAULT_AIM_GAIN, 0.1, 5.0)
-        self.aim_gain_y = self.read_bounded_float(
-            "aim_gain_y", DEFAULT_AIM_GAIN, 0.1, 5.0)
-        self.aim_smoothing = self.read_bounded_float(
-            "aim_smoothing", DEFAULT_AIM_SMOOTHING, 0.05, 1.0)
-        self.aim_deadzone = self.read_bounded_float(
-            "aim_deadzone_px", DEFAULT_AIM_DEADZONE, 0, 50)
-        self.aim_max_step = self.read_bounded_float(
-            "aim_max_step_px", DEFAULT_AIM_MAX_STEP, 10, 300)
-        model_setting = str(self.config.get("aim_model_path", DEFAULT_AIM_MODEL))
-        model_path = Path(model_setting)
-        if model_path.is_absolute():
-            self.aim_model_path = model_path
-        else:
-            self.aim_model_path = APP_DIR / model_path
-            if not self.aim_model_path.is_file():  # 单文件 EXE 里模型在解包目录
-                bundled = Path(getattr(sys, "_MEIPASS", "")) / model_path
-                if bundled.is_file():
-                    self.aim_model_path = bundled
         self.run_event = threading.Event()
         self._auto_thread = None
-        self._aim_engine = None
-        self._aim_status_timer = None
-        self._aim_last_status = ""
         self.init_ui()
         self.setup_signals()
-        self.resize(640, 760)
-        self.setWindowTitle("放卡挂机 + 自动瞄准")
+        self.resize(640, 620)
+        self.setWindowTitle("放卡挂机")
 
     def init_ui(self):
         layout = QVBoxLayout()
@@ -283,65 +239,6 @@ class MacroApp(QWidget):
         wait_layout.addStretch()
         layout.addLayout(wait_layout)
 
-        self.aim_status_label = QLabel("F12 自动瞄准：已关闭")
-        self.aim_status_label.setStyleSheet("color: #666;")
-        layout.addWidget(self.aim_status_label)
-
-        aim_row = QHBoxLayout()
-        aim_row.addWidget(QLabel("瞄准点："))
-        self.aim_point_combo = QComboBox(self)
-        self.aim_point_combo.addItem("胸口（默认）", "chest")
-        self.aim_point_combo.addItem("头部", "head")
-        self.aim_point_combo.setCurrentIndex(
-            0 if self.aim_point == "chest" else 1)
-        aim_row.addWidget(self.aim_point_combo)
-        aim_row.addWidget(QLabel("置信度："))
-        self.aim_conf_spin = QDoubleSpinBox(self)
-        self.aim_conf_spin.setRange(0.05, 0.95)
-        self.aim_conf_spin.setDecimals(2)
-        self.aim_conf_spin.setSingleStep(0.05)
-        self.aim_conf_spin.setValue(self.aim_conf)
-        aim_row.addWidget(self.aim_conf_spin)
-        aim_row.addWidget(QLabel("平滑："))
-        self.aim_smoothing_spin = QDoubleSpinBox(self)
-        self.aim_smoothing_spin.setRange(0.05, 1.0)
-        self.aim_smoothing_spin.setDecimals(2)
-        self.aim_smoothing_spin.setSingleStep(0.05)
-        self.aim_smoothing_spin.setValue(self.aim_smoothing)
-        aim_row.addWidget(self.aim_smoothing_spin)
-        aim_row.addStretch()
-        layout.addLayout(aim_row)
-
-        aim_row2 = QHBoxLayout()
-        aim_row2.addWidget(QLabel("增益X："))
-        self.aim_gain_x_spin = QDoubleSpinBox(self)
-        self.aim_gain_x_spin.setRange(0.1, 5.0)
-        self.aim_gain_x_spin.setDecimals(2)
-        self.aim_gain_x_spin.setSingleStep(0.05)
-        self.aim_gain_x_spin.setValue(self.aim_gain_x)
-        aim_row2.addWidget(self.aim_gain_x_spin)
-        aim_row2.addWidget(QLabel("增益Y："))
-        self.aim_gain_y_spin = QDoubleSpinBox(self)
-        self.aim_gain_y_spin.setRange(0.1, 5.0)
-        self.aim_gain_y_spin.setDecimals(2)
-        self.aim_gain_y_spin.setSingleStep(0.05)
-        self.aim_gain_y_spin.setValue(self.aim_gain_y)
-        aim_row2.addWidget(self.aim_gain_y_spin)
-        aim_row2.addWidget(QLabel("死区(px)："))
-        self.aim_deadzone_spin = QDoubleSpinBox(self)
-        self.aim_deadzone_spin.setRange(0, 50)
-        self.aim_deadzone_spin.setDecimals(0)
-        self.aim_deadzone_spin.setValue(self.aim_deadzone)
-        aim_row2.addWidget(self.aim_deadzone_spin)
-        aim_row2.addWidget(QLabel("最大步长(px)："))
-        self.aim_max_step_spin = QDoubleSpinBox(self)
-        self.aim_max_step_spin.setRange(10, 300)
-        self.aim_max_step_spin.setDecimals(0)
-        self.aim_max_step_spin.setValue(self.aim_max_step)
-        aim_row2.addWidget(self.aim_max_step_spin)
-        aim_row2.addStretch()
-        layout.addLayout(aim_row2)
-
         self.custom_position_label = QLabel()
         self.custom_position_label.setWordWrap(True)
         capture_tip = QLabel("先手动按 E 打开面板：鼠标指向卡片中央按 F6，指向召唤Boss按钮中央按 F7（位置按游戏窗口比例保存）。")
@@ -356,7 +253,6 @@ class MacroApp(QWidget):
         lbl_tip = QLabel(
             "•F11：面板未开先按 E（每次按完最多等 1 秒；没等到会先静默复查 0.6 秒再按，避免把刚打开的面板关掉；最多 30 次，仍失败自动停止循环）→ 点卡片 → 点召唤Boss → 面板关闭后等待设定秒数（默认 5 秒）立即开始下一轮；"
             "失败自动跳过重试；再按 F11 停止。\n"
-            "•F12：持续自动瞄准开/关；只瞄模型判定的可打目标，趴地/爬行等无效状态自动跳过；F11 运行时会先停止瞄准。\n"
             "•F6 记录卡片中心，F7 记录“召唤Boss”按钮中心，取点需在面板打开且未自动运行时进行。\n"
             "启动前请关闭召唤面板，保持游戏在前台。")
         lbl_tip.setWordWrap(True)
@@ -379,7 +275,6 @@ class MacroApp(QWidget):
     def restart_program(self):
         self._pressed_function_keys.clear()
         self.run_event.clear()
-        self.stop_aim("重启脚本，自动关闭瞄准")
         self.log_signal.emit("[系统] 正在重新获取键盘监听权限...")
         if getattr(self, "key_listener", None) is not None:
             self.key_listener.stop()
@@ -395,15 +290,10 @@ class MacroApp(QWidget):
             on_release=self.on_key_release
         )
         self.key_listener.start()
-        if self._aim_status_timer is None:
-            self._aim_status_timer = QTimer(self)
-            self._aim_status_timer.setInterval(500)
-            self._aim_status_timer.timeout.connect(self.update_aim_status)
-        self._aim_status_timer.start()
 
     def on_key_press(self, key):
         try:
-            if key in (Key.f6, Key.f7, Key.f11, Key.f12):
+            if key in (Key.f6, Key.f7, Key.f11):
                 if key in self._pressed_function_keys:
                     return
                 self._pressed_function_keys.add(key)
@@ -413,8 +303,6 @@ class MacroApp(QWidget):
                 self.capture_point_signal.emit("summon")
             elif key == Key.f11:
                 self.f11_signal.emit()
-            elif key == Key.f12:
-                self.handle_f12()
         except Exception as e:
             self.log_signal.emit(f"[错误] 按键处理异常: {str(e)}")
 
@@ -428,86 +316,6 @@ class MacroApp(QWidget):
         self.Card_statistic = self.Value_Get()
         self.Card_statistic_ed = 0
         self.start_auto_cycle()
-
-    def handle_f12(self):
-        if self.run_event.is_set():
-            self.log_signal.emit("[瞄准] F11 放卡运行中，请先按 F11 停止再开启瞄准")
-            return
-        if self._aim_engine is not None and self._aim_engine.running:
-            self.stop_aim("F12 关闭自动瞄准")
-        else:
-            self.start_aim()
-
-    def start_aim(self):
-        if AimEngine is None or AimSettings is None:
-            self.log_signal.emit("[瞄准] 瞄准模块不可用（缺少 aim_engine.py 或 OpenCV）")
-            return
-        if not self.aim_model_path.is_file():
-            self.log_signal.emit(f"[瞄准] 模型不存在: {self.aim_model_path}")
-            return
-        if find_game_window() is None:
-            self.log_signal.emit("[瞄准] 未找到游戏窗口，请先进入游戏")
-            return
-        if self._aim_engine is not None:
-            self._aim_engine.stop(0.5)
-            self._aim_engine = None
-        if not focus_game_window():
-            self.log_signal.emit("[瞄准] 未能自动切到游戏前台；切回游戏后才会开始修正")
-        settings = AimSettings(
-            conf=self.aim_conf_spin.value(),
-            gain_x=self.aim_gain_x_spin.value(),
-            gain_y=self.aim_gain_y_spin.value(),
-            smoothing=self.aim_smoothing_spin.value(),
-            deadzone_px=int(round(self.aim_deadzone_spin.value())),
-            max_step_px=int(round(self.aim_max_step_spin.value())),
-            aim_point=self.aim_point_combo.currentData(),
-        )
-        self._aim_engine = AimEngine(
-            self.aim_model_path,
-            get_rect=game_client_rect,
-            is_active=game_is_foreground,
-            log=self.log_signal.emit,
-            settings=settings,
-        )
-        self._aim_engine.start()
-        self.log_signal.emit(
-            f"[瞄准] F12 开启：{'头部' if settings.aim_point == 'head' else '胸口'}，"
-            f"置信度{settings.conf:.2f}，增益X{settings.gain_x:.2f}/Y{settings.gain_y:.2f}，"
-            f"平滑{settings.smoothing:.2f}，死区{settings.deadzone_px}px")
-
-    def stop_aim(self, reason="关闭自动瞄准"):
-        if self._aim_engine is None:
-            return
-        self._aim_engine.stop()
-        self._aim_engine = None
-        self._aim_last_status = ""
-        self.update_aim_status()
-        self.log_signal.emit(f"[瞄准] {reason}")
-
-    def update_aim_status(self):
-        if self._aim_engine is None:
-            text, color = "F12 自动瞄准：已关闭", "#666"
-        else:
-            status = dict(self._aim_engine.status)
-            error = status.get("error") or ""
-            if error:
-                text, color = f"F12 自动瞄准：错误 - {error}", "#c00"
-            elif status.get("running") and not status.get("model_loaded"):
-                text, color = "F12 自动瞄准：加载模型中...", "#c80"
-            elif status.get("running"):
-                target_text = "锁定目标" if status.get("target") else \
-                    status.get("message", "运行中")
-                text = (f"F12 自动瞄准：{status.get('fps', 0):.1f}FPS / "
-                        f"{status.get('latency_ms', 0):.0f}ms / "
-                        f"检出{status.get('detections', 0)} / {target_text}")
-                color = "#080"
-            else:
-                text = f"F12 自动瞄准：已停止（{status.get('message', '')}）"
-                color = "#666"
-        if text != self._aim_last_status:
-            self._aim_status_label.setText(text)
-            self._aim_status_label.setStyleSheet(f"color: {color};")
-            self._aim_last_status = text
 
     def start_auto_cycle(self):
         if self._auto_thread is not None and self._auto_thread.is_alive():
@@ -526,8 +334,6 @@ class MacroApp(QWidget):
         if rect is None:
             self.log_signal.emit("[设置] 游戏窗口已最小化或不可用，请还原窗口后再按 F11")
             return
-        if self._aim_engine is not None:
-            self.stop_aim("F11 启动，自动关闭瞄准")
         self.run_event.set()
         self._consecutive_failures = 0
         template_size = ""
@@ -825,19 +631,6 @@ class MacroApp(QWidget):
             return value
         return default
 
-    def read_choice(self, key, default, options):
-        value = self.config.get(key)
-        if isinstance(value, str) and value in options:
-            return value
-        return default
-
-    def read_bounded_float(self, key, default, low, high):
-        value = self.config.get(key)
-        if (isinstance(value, (int, float)) and not isinstance(value, bool)
-                and low <= value <= high):
-            return float(value)
-        return default
-
     def update_custom_position_label(self):
         rect = game_client_rect()
         if rect:
@@ -908,37 +701,21 @@ class MacroApp(QWidget):
 
     def save_config(self):
         wait_seconds = self.post_summon_delay.value()
-        # 合并而不是整体覆盖，避免清掉旧版本写过的其它键
-        merged = dict(self.config)
+        # 合并而不是整体覆盖，避免清掉旧版本写过的其它键；
+        # 已移除的瞄准参数（aim_*）不保留，保存后配置保持干净
+        merged = {k: v for k, v in self.config.items() if not k.startswith("aim_")}
         merged.update({
             "post_summon_seconds": wait_seconds,
             "card_point_ratio": list(self.card_ratio),
             "summon_point_ratio": list(self.summon_ratio),
             "button_template_client_width": self.template_client_width,
-            "aim_model_path": self.config.get("aim_model_path", DEFAULT_AIM_MODEL),
-            "aim_point": self.aim_point_combo.currentData(),
-            "aim_conf": self.aim_conf_spin.value(),
-            "aim_gain_x": self.aim_gain_x_spin.value(),
-            "aim_gain_y": self.aim_gain_y_spin.value(),
-            "aim_smoothing": self.aim_smoothing_spin.value(),
-            "aim_deadzone_px": int(round(self.aim_deadzone_spin.value())),
-            "aim_max_step_px": int(round(self.aim_max_step_spin.value())),
         })
         self.config = merged
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=2, ensure_ascii=False)
             self.post_summon_seconds = wait_seconds
-            self.aim_point = self.aim_point_combo.currentData()
-            self.aim_conf = self.aim_conf_spin.value()
-            self.aim_gain_x = self.aim_gain_x_spin.value()
-            self.aim_gain_y = self.aim_gain_y_spin.value()
-            self.aim_smoothing = self.aim_smoothing_spin.value()
-            self.aim_deadzone = self.aim_deadzone_spin.value()
-            self.aim_max_step = self.aim_max_step_spin.value()
             self.log_signal.emit("[系统] 配置已保存")
-            if self._aim_engine is not None:
-                self.log_signal.emit("[瞄准] 参数修改需按 F12 重开瞄准后生效")
         except Exception as e:
             self.log_signal.emit(f"[错误] 保存失败: {str(e)}")
 
@@ -956,11 +733,6 @@ class MacroApp(QWidget):
 
     def closeEvent(self, event):
         self.run_event.clear()
-        if self._aim_engine is not None:
-            self._aim_engine.stop(0.5)
-            self._aim_engine = None
-        if self._aim_status_timer is not None:
-            self._aim_status_timer.stop()
         if getattr(self, "key_listener", None) is not None:
             self.key_listener.stop()
         event.accept()
